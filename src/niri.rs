@@ -810,6 +810,23 @@ impl State {
         self.niri.refresh_layout();
 
         self.niri.cursor_manager.check_cursor_image_surface_alive();
+        // Also handles modifier changes from virtual keyboards, keymap changes, and resets.
+        let mod_down = {
+            let config = self.niri.config.borrow();
+            let mods = self.niri.seat.get_keyboard().unwrap().modifier_state();
+            config.cursor.shake_to_enlarge
+                && crate::input::modifiers_from_state(mods)
+                    .contains(self.backend.mod_key(&config).to_modifiers())
+        };
+        if self
+            .niri
+            .cursor_manager
+            .shake
+            .set_mod_down(mod_down, self.niri.clock.now_unadjusted())
+            && self.niri.cursor_enlargement() > 1.
+        {
+            self.niri.queue_redraw_all();
+        }
         self.niri.refresh_pointer_outputs();
         self.niri.global_space.refresh();
         self.niri.refresh_idle_inhibit();
@@ -3683,6 +3700,16 @@ impl Niri {
         }
     }
 
+    fn cursor_enlargement(&self) -> f64 {
+        let config = self.config.borrow();
+        if !config.cursor.shake_to_enlarge || self.tablet_cursor_location.is_some() {
+            return 1.;
+        }
+        self.cursor_manager
+            .shake
+            .scale(self.clock.now_unadjusted(), !config.animations.off)
+    }
+
     pub fn render_pointer<R: NiriRenderer>(
         &self,
         renderer: &mut R,
@@ -3701,9 +3728,13 @@ impl Niri {
 
         // Get the render cursor to draw.
         let cursor_scale = output_scale.integer_scale();
-        let render_cursor = self.cursor_manager.get_render_cursor(cursor_scale);
+        let enlargement = self.cursor_enlargement();
+        let render_cursor = self
+            .cursor_manager
+            .get_render_cursor(cursor_scale, enlargement);
 
         let output_scale = Scale::from(output.current_scale().fractional_scale());
+        let origin = pointer_pos.to_physical_precise_round(output_scale);
 
         match render_cursor {
             RenderCursor::Hidden => (),
@@ -3718,30 +3749,31 @@ impl Niri {
                     output_scale,
                     1.,
                     Kind::Cursor,
-                    &mut |elem| push(elem.into()),
+                    &mut |elem| {
+                        push(RescaleRenderElement::from_element(elem, origin, enlargement).into())
+                    },
                 );
             }
-            RenderCursor::Named {
-                icon,
-                scale,
-                cursor,
-            } => {
-                let (idx, frame) = cursor.frame(self.start_time.elapsed().as_millis() as u32);
-                let hotspot = XCursor::hotspot(frame).to_logical(scale);
-                let pointer_pos =
-                    (pointer_pos - hotspot.to_f64()).to_physical_precise_round(output_scale);
+            RenderCursor::Named(named) => {
+                let (idx, frame) = named
+                    .cursor
+                    .frame(self.start_time.elapsed().as_millis() as u32);
+                let hotspot = named.hotspot(frame);
+                let pointer_pos = (pointer_pos - hotspot).to_physical_precise_round(output_scale);
 
-                let texture = self.cursor_texture_cache.get(icon, scale, &cursor, idx);
+                let texture = self.cursor_texture_cache.get(&named, idx);
                 match MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     pointer_pos,
                     &texture,
                     None,
-                    None,
-                    None,
+                    named.src(frame),
+                    Some(named.size(frame)),
                     Kind::Cursor,
                 ) {
-                    Ok(element) => push(element.into()),
+                    Ok(element) => push(
+                        RescaleRenderElement::from_element(element, origin, enlargement).into(),
+                    ),
                     Err(err) => {
                         warn!("error importing a cursor texture: {err:?}");
                     }
@@ -3759,7 +3791,7 @@ impl Niri {
                 output_scale,
                 1.,
                 Kind::ScanoutCandidate,
-                &mut |elem| push(elem.into()),
+                &mut |elem| push(RescaleRenderElement::from_element(elem, origin, 1.).into()),
             );
         }
     }
@@ -3836,6 +3868,8 @@ impl Niri {
             .tablet_cursor_location
             .unwrap_or_else(|| self.seat.get_pointer().unwrap().current_location());
 
+        let enlargement = self.cursor_enlargement();
+
         match self.cursor_manager.cursor_image() {
             CursorImageStatus::Surface(ref surface) => {
                 let hotspot = with_states(surface, |states| {
@@ -3867,8 +3901,30 @@ impl Niri {
                     let geo = self.global_space.output_geometry(output).unwrap();
 
                     // Compute pointer surface overlap.
-                    if let Some(mut overlap) = geo.intersection(bbox) {
-                        overlap.loc -= surface_pos;
+                    // Shake enlargement scales the drawn cursor around the pointer. The overlap
+                    // sent to the surface stays in the surface's own coordinates.
+                    let overlap = if enlargement == 1. {
+                        geo.intersection(bbox).map(|mut overlap| {
+                            overlap.loc -= surface_pos;
+                            overlap
+                        })
+                    } else {
+                        let mut visual_bbox = bbox.to_f64();
+                        let pointer = pointer_pos.to_f64();
+                        visual_bbox.loc =
+                            pointer + (visual_bbox.loc - pointer).upscale(enlargement);
+                        visual_bbox.size = visual_bbox.size.upscale(enlargement);
+                        geo.to_f64().intersection(visual_bbox).map(|overlap| {
+                            let mut surface_overlap = overlap;
+                            surface_overlap.loc =
+                                pointer + (surface_overlap.loc - pointer).downscale(enlargement);
+                            surface_overlap.loc -= surface_pos.to_f64();
+                            surface_overlap.size = surface_overlap.size.downscale(enlargement);
+                            surface_overlap.to_i32_round()
+                        })
+                    };
+
+                    if let Some(overlap) = overlap {
                         cursor_scale =
                             f64::max(cursor_scale, output.current_scale().fractional_scale());
                         // FIXME: using the largest overlapping or "primary" output transform would
@@ -3880,6 +3936,7 @@ impl Niri {
                     }
 
                     // Compute DnD icon surface overlap.
+                    // The icon itself is not enlarged.
                     if let Some((surface, bbox)) = dnd {
                         if let Some(mut overlap) = geo.intersection(bbox) {
                             overlap.loc -= surface_pos;
@@ -4594,6 +4651,7 @@ impl Niri {
 
         let mut res = RenderResult::Skipped;
         if self.monitors_active {
+            let cursor_enlargement = self.cursor_enlargement();
             let state = self.output_state.get_mut(output).unwrap();
             state.unfinished_animations_remain = self.layout.are_animations_ongoing(Some(output));
             state.unfinished_animations_remain |=
@@ -4604,9 +4662,15 @@ impl Niri {
             state.unfinished_animations_remain |= state.screen_transition.is_some();
 
             // Also keep redrawing if the current cursor is animated.
-            state.unfinished_animations_remain |= self
-                .cursor_manager
-                .is_current_cursor_animated(output.current_scale().integer_scale());
+            state.unfinished_animations_remain |= self.cursor_manager.is_current_cursor_animated(
+                output.current_scale().integer_scale(),
+                cursor_enlargement,
+            );
+
+            // Keep scheduling frames until the enlarged cursor has shrunk back, even at rest.
+            // Holding Mod pauses the timer, so only input needs to schedule a redraw then.
+            state.unfinished_animations_remain |=
+                cursor_enlargement > 1. && !self.cursor_manager.shake.is_held();
 
             // Also check layer surfaces.
             if !state.unfinished_animations_remain {
@@ -6494,8 +6558,8 @@ fn scale_relocate_crop<E: Element>(
 
 niri_render_elements! {
     PointerRenderElements<R> => {
-        Wayland = WaylandSurfaceRenderElement<R>,
-        NamedPointer = MemoryRenderBufferRenderElement<R>,
+        Wayland = RescaleRenderElement<WaylandSurfaceRenderElement<R>>,
+        NamedPointer = RescaleRenderElement<MemoryRenderBufferRenderElement<R>>,
     }
 }
 

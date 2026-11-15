@@ -167,6 +167,27 @@ cursor {
 }
 ```
 
+#### `shake-to-enlarge`
+
+Quickly move the mouse or touchpad pointer back and forth to temporarily enlarge the cursor
+to three times its normal size. The cursor stays enlarged for one second after the last shake,
+then shrinks back over 300 milliseconds. Continuing to shake extends this time.
+Holding <kbd>Mod</kbd> pauses this timer and keeps the cursor at its current enlarged size.
+Releasing <kbd>Mod</kbd> resumes the timer. Holding <kbd>Mod</kbd> by itself does not enlarge the cursor.
+
+This is disabled by default. It works with both cursor themes and application-provided cursors.
+For theme cursors, niri loads a larger image when available to keep the enlarged cursor sharp.
+Themes without larger images and application-provided cursors may look blurry when enlarged.
+The click position stays at the same point in the cursor. Tablet and touchscreen input do not
+trigger enlargement, nor does motion while an application has locked the pointer.
+With animations disabled, the cursor returns to its normal size immediately after the one-second hold.
+
+```kdl
+cursor {
+    shake-to-enlarge
+}
+```
+
 #### `hide-when-typing`
 
 <sup>Since: 0.1.10</sup>

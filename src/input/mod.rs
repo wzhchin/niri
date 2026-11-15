@@ -2577,6 +2577,13 @@ impl State {
             }
         }
 
+        if self.niri.config.borrow().cursor.shake_to_enlarge {
+            self.niri
+                .cursor_manager
+                .shake
+                .motion(event.delta(), self.niri.clock.now_unadjusted());
+        }
+
         self.niri.handle_focus_follows_mouse(&under);
 
         self.niri.pointer_contents.clone_from(&under);
@@ -2654,6 +2661,13 @@ impl State {
         let serial = SERIAL_COUNTER.next_serial();
 
         let pointer = self.niri.seat.get_pointer().unwrap();
+
+        if self.niri.config.borrow().cursor.shake_to_enlarge {
+            self.niri.cursor_manager.shake.motion(
+                pos - pointer.current_location(),
+                self.niri.clock.now_unadjusted(),
+            );
+        }
 
         if let Some(output) = self.niri.screenshot_ui.selection_output() {
             let geom = self.niri.global_space.output_geometry(output).unwrap();
@@ -2976,9 +2990,9 @@ impl State {
                             };
                             let grab = ResizeGrab::new(start_data, window.clone());
                             pointer.set_grab(self, grab, serial, Focus::Clear);
-                            self.niri.cursor_manager.set_cursor_image(
-                                CursorImageStatus::Named(edges.cursor_icon()),
-                            );
+                            self.niri
+                                .cursor_manager
+                                .set_cursor_image(CursorImageStatus::Named(edges.cursor_icon()));
                         }
                     }
                 }
@@ -4496,7 +4510,7 @@ fn find_configured_switch_action(
         .map(|switch_action| Action::Spawn(switch_action.spawn.clone()))
 }
 
-fn modifiers_from_state(mods: ModifiersState) -> Modifiers {
+pub(crate) fn modifiers_from_state(mods: ModifiersState) -> Modifiers {
     let mut modifiers = Modifiers::empty();
     if mods.ctrl {
         modifiers |= Modifiers::CTRL;
