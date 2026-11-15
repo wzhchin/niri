@@ -18,6 +18,7 @@ pub struct Layout {
     pub default_column_width: Option<PresetSize>,
     pub preset_window_heights: Vec<PresetSize>,
     pub center_focused_column: CenterFocusedColumn,
+    pub disable_auto_scroll_on_click: bool,
     pub always_center_single_column: bool,
     pub empty_workspace_above_first: bool,
     pub default_column_display: ColumnDisplay,
@@ -42,6 +43,7 @@ impl Default for Layout {
             ],
             default_column_width: Some(PresetSize::Proportion(0.5)),
             center_focused_column: CenterFocusedColumn::Never,
+            disable_auto_scroll_on_click: false,
             always_center_single_column: false,
             empty_workspace_above_first: false,
             default_column_display: ColumnDisplay::Normal,
@@ -67,6 +69,7 @@ impl MergeWith<LayoutPart> for Layout {
             shadow,
             tab_indicator,
             insert_hint,
+            disable_auto_scroll_on_click,
             always_center_single_column,
             empty_workspace_above_first,
             gaps,
@@ -117,6 +120,8 @@ pub struct LayoutPart {
     pub preset_window_heights: Option<Vec<PresetSize>>,
     #[knuffel(child, unwrap(argument))]
     pub center_focused_column: Option<CenterFocusedColumn>,
+    #[knuffel(child)]
+    pub disable_auto_scroll_on_click: Option<Flag>,
     #[knuffel(child)]
     pub always_center_single_column: Option<Flag>,
     #[knuffel(child)]

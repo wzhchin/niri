@@ -490,6 +490,7 @@ enum Op {
     FocusWindowOrWorkspaceDown,
     FocusWindowOrWorkspaceUp,
     FocusWindow(#[proptest(strategy = "1..=5usize")] usize),
+    ClickWindow(#[proptest(strategy = "1..=5usize")] usize),
     FocusWindowInColumn(#[proptest(strategy = "1..=5u8")] u8),
     FocusWindowTop,
     FocusWindowBottom,
@@ -1206,6 +1207,7 @@ impl Op {
             Op::FocusWindowOrWorkspaceDown => layout.focus_window_or_workspace_down(),
             Op::FocusWindowOrWorkspaceUp => layout.focus_window_or_workspace_up(),
             Op::FocusWindow(id) => layout.activate_window(&id),
+            Op::ClickWindow(id) => layout.activate_window_on_click(&id),
             Op::FocusWindowInColumn(index) => layout.focus_window_in_column(index),
             Op::FocusWindowTop => layout.focus_window_top(),
             Op::FocusWindowBottom => layout.focus_window_bottom(),
@@ -1937,6 +1939,8 @@ fn operations_dont_panic() {
         Op::MaximizeWindowToEdges { id: Some(3) },
         Op::FocusColumnLeft,
         Op::FocusColumnRight,
+        Op::ClickWindow(0),
+        Op::ClickWindow(1),
         Op::FocusColumnRightOrFirst,
         Op::FocusColumnLeftOrLast,
         Op::FocusWindowOrMonitorUp(0),
@@ -2141,6 +2145,8 @@ fn operations_from_starting_state_dont_panic() {
         },
         Op::FocusColumnLeft,
         Op::FocusColumnRight,
+        Op::ClickWindow(1),
+        Op::ClickWindow(2),
         Op::FocusColumnRightOrFirst,
         Op::FocusColumnLeftOrLast,
         Op::FocusWindowOrMonitorUp(0),
@@ -3590,6 +3596,182 @@ fn interactive_resize_to_negative() {
     check_ops(ops);
 }
 
+fn set_up_click_windows(mut options: Options) -> Layout<TestWindow> {
+    // Use the windows' natural width (900 px), so that with a 1280 px wide view the second
+    // column is partially off-screen.
+    options.layout.default_column_width = None;
+
+    check_ops_with_options(
+        options,
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams {
+                    bbox: Rectangle::from_size(Size::from((900, 200))),
+                    ..TestWindowParams::new(1)
+                },
+            },
+            Op::AddWindow {
+                params: TestWindowParams {
+                    bbox: Rectangle::from_size(Size::from((900, 200))),
+                    ..TestWindowParams::new(2)
+                },
+            },
+            Op::Communicate(1),
+            Op::Communicate(2),
+            Op::CompleteAnimations,
+        ],
+    )
+}
+
+#[test]
+fn click_window_auto_scroll() {
+    for center_focused_column in [
+        CenterFocusedColumn::Never,
+        CenterFocusedColumn::Always,
+        CenterFocusedColumn::OnOverflow,
+    ] {
+        for disable_auto_scroll_on_click in [false, true] {
+            for (start, target) in [(1, 2), (2, 1)] {
+                let options = Options {
+                    layout: niri_config::Layout {
+                        center_focused_column,
+                        disable_auto_scroll_on_click,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut layout = set_up_click_windows(options);
+                check_ops_on_layout(
+                    &mut layout,
+                    [Op::FocusWindow(start), Op::CompleteAnimations],
+                );
+                let ws = layout.active_workspace().unwrap();
+                let before = ws.scrolling().view_pos();
+                let (tile, pos, _) = ws
+                    .tiles_with_render_positions()
+                    .find(|(tile, _, _)| tile.window().id() == &target)
+                    .unwrap();
+                let right = pos.x + tile.tile_size().w;
+                assert!(pos.x < 0. || right > ws.scrolling().view_size().w);
+                assert!(right > 0. && pos.x < ws.scrolling().view_size().w);
+
+                check_ops_on_layout(
+                    &mut layout,
+                    [
+                        Op::ClickWindow(target),
+                        Op::Refresh { is_active: true },
+                        Op::CompleteAnimations,
+                    ],
+                );
+                let ws = layout.active_workspace().unwrap();
+                let active = ws.active_window().unwrap();
+                assert_eq!(active.id(), &target);
+                assert!(active.0.pending_activated.get());
+                let after = ws.scrolling().view_pos();
+                if disable_auto_scroll_on_click {
+                    approx::assert_abs_diff_eq!(before, after);
+                } else {
+                    assert!((after - before).abs() > 1.);
+                }
+
+                // Clients commit again after receiving the activation change, even if their
+                // size stays the same. These commits must not restart auto-scrolling.
+                for window in [start, target] {
+                    layout.update_window(&window, None);
+                }
+                check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+                let after_commit = layout.active_workspace().unwrap().scrolling().view_pos();
+                approx::assert_abs_diff_eq!(after_commit, after);
+
+                // Keyboard focus still brings the window fully into view.
+                check_ops_on_layout(
+                    &mut layout,
+                    [
+                        Op::FocusWindow(start),
+                        Op::CompleteAnimations,
+                        Op::FocusWindow(target),
+                        Op::CompleteAnimations,
+                    ],
+                );
+                let after = layout.active_workspace().unwrap().scrolling().view_pos();
+                assert!((after - before).abs() > 1.);
+            }
+        }
+    }
+}
+
+#[test]
+fn click_window_still_scrolls_on_size_change() {
+    for change in [
+        Op::SetForcedSize {
+            id: 2,
+            size: Some(Size::from((1100, 200))),
+        },
+        Op::FullscreenWindow(2),
+        Op::MaximizeWindowToEdges { id: Some(2) },
+    ] {
+        let options = Options {
+            layout: niri_config::Layout {
+                disable_auto_scroll_on_click: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut layout = set_up_click_windows(options);
+        check_ops_on_layout(
+            &mut layout,
+            [
+                Op::FocusWindow(1),
+                Op::CompleteAnimations,
+                Op::ClickWindow(2),
+            ],
+        );
+        let before = layout.active_workspace().unwrap().scrolling().view_pos();
+
+        check_ops_on_layout(
+            &mut layout,
+            [change, Op::Communicate(2), Op::CompleteAnimations],
+        );
+        let after = layout.active_workspace().unwrap().scrolling().view_pos();
+        assert!((after - before).abs() > 1.);
+    }
+}
+
+#[test]
+fn click_window_stops_view_animation() {
+    for target in [1, 2] {
+        let options = Options {
+            layout: niri_config::Layout {
+                disable_auto_scroll_on_click: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut layout = set_up_click_windows(options);
+        check_ops_on_layout(
+            &mut layout,
+            [
+                Op::FocusWindow(1),
+                Op::CompleteAnimations,
+                Op::FocusWindow(2),
+                Op::AdvanceAnimations { msec_delta: 50 },
+            ],
+        );
+        let scrolling = layout.active_workspace().unwrap().scrolling();
+        let before = scrolling.view_pos();
+        assert!((scrolling.target_view_pos() - before).abs() > 1.);
+
+        check_ops_on_layout(
+            &mut layout,
+            [Op::ClickWindow(target), Op::CompleteAnimations],
+        );
+        let ws = layout.active_workspace().unwrap();
+        assert_eq!(ws.active_window().unwrap().id(), &target);
+        approx::assert_abs_diff_eq!(ws.scrolling().view_pos(), before);
+    }
+}
+
 #[test]
 fn windows_on_other_workspaces_remain_activated() {
     let ops = [
@@ -4914,6 +5096,7 @@ prop_compose! {
         shadow in prop::option::of(arbitrary_shadow()),
         tab_indicator in prop::option::of(arbitrary_tab_indicator()),
         center_focused_column in prop::option::of(arbitrary_center_focused_column()),
+        disable_auto_scroll_on_click in prop::option::of(any::<bool>().prop_map(Flag)),
         always_center_single_column in prop::option::of(any::<bool>().prop_map(Flag)),
         empty_workspace_above_first in prop::option::of(any::<bool>().prop_map(Flag)),
     ) -> niri_config::LayoutPart {
@@ -4921,6 +5104,7 @@ prop_compose! {
             gaps,
             struts,
             center_focused_column,
+            disable_auto_scroll_on_click,
             always_center_single_column,
             empty_workspace_above_first,
             focus_ring,

@@ -1303,6 +1303,7 @@ mod tests {
                 }
 
                 center-focused-column "on-overflow"
+                disable-auto-scroll-on-click
 
                 default-column-display "tabbed"
 
@@ -1968,6 +1969,7 @@ mod tests {
                     ),
                 ],
                 center_focused_column: OnOverflow,
+                disable_auto_scroll_on_click: true,
                 always_center_single_column: false,
                 empty_workspace_above_first: false,
                 default_column_display: Tabbed,

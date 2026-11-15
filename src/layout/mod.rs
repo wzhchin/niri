@@ -1582,6 +1582,14 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn activate_window(&mut self, window: &W::Id) {
+        self.activate_window_impl(window, false);
+    }
+
+    pub fn activate_window_on_click(&mut self, window: &W::Id) {
+        self.activate_window_impl(window, true);
+    }
+
+    fn activate_window_impl(&mut self, window: &W::Id, is_mouse_click: bool) {
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().id() == window {
                 return;
@@ -1599,7 +1607,8 @@ impl<W: LayoutElement> Layout<W> {
 
         for (monitor_idx, mon) in monitors.iter_mut().enumerate() {
             for (workspace_idx, ws) in mon.workspaces.iter_mut().enumerate() {
-                if ws.activate_window(window) {
+                let scroll = !is_mouse_click || !ws.options.layout.disable_auto_scroll_on_click;
+                if ws.activate_window(window, scroll) {
                     *active_monitor_idx = monitor_idx;
 
                     // If currently in the middle of a vertical swipe between the target workspace
@@ -2838,7 +2847,7 @@ impl<W: LayoutElement> Layout<W> {
                                 DndHoldTarget::Window(id) => mon
                                     .workspaces
                                     .iter_mut()
-                                    .position(|ws| ws.activate_window(&id))
+                                    .position(|ws| ws.activate_window(&id, true))
                                     .unwrap(),
                                 DndHoldTarget::Workspace(id) => mon.idx_of_ws(id).unwrap(),
                             };
@@ -4306,7 +4315,7 @@ impl<W: LayoutElement> Layout<W> {
                     ws.dnd_scroll_gesture_end();
 
                     if moved_tile_was_active {
-                        ws.activate_window(&window_id);
+                        ws.activate_window(&window_id, true);
                     }
                 }
 

@@ -3617,9 +3617,10 @@ impl State {
 
             if let Some(mapped) = self.niri.window_under_cursor() {
                 let window = mapped.window.clone();
+                let resize_with_left = button == Some(MouseButton::Left) && mod_down && mods.shift;
 
                 // Check if we need to start an interactive move.
-                if button == Some(MouseButton::Left) && !pointer.is_grabbed() {
+                if button == Some(MouseButton::Left) && !resize_with_left && !pointer.is_grabbed() {
                     if is_overview_open || mod_down {
                         let location = pointer.current_location();
 
@@ -3653,7 +3654,10 @@ impl State {
                     }
                 }
                 // Check if we need to start an interactive resize.
-                else if button == Some(MouseButton::Right) && !pointer.is_grabbed() && mod_down {
+                else if (button == Some(MouseButton::Right) || resize_with_left)
+                    && !pointer.is_grabbed()
+                    && mod_down
+                {
                     let location = pointer.current_location();
                     let (output, pos_within_output) = self.niri.output_under(location).unwrap();
                     let edges = self
@@ -3722,7 +3726,11 @@ impl State {
                 }
 
                 if !is_overview_open {
-                    self.niri.layout.activate_window(&window);
+                    if mod_down {
+                        self.niri.layout.activate_window(&window);
+                    } else {
+                        self.niri.layout.activate_window_on_click(&window);
+                    }
                 }
 
                 // FIXME: granular.
