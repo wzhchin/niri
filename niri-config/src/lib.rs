@@ -1321,6 +1321,7 @@ mod tests {
             cursor {
                 xcursor-theme "breeze_cursors"
                 xcursor-size 16
+                shake-to-enlarge
                 hide-when-typing
                 hide-after-inactive-ms 3000
             }
@@ -2005,6 +2006,7 @@ mod tests {
             cursor: Cursor {
                 xcursor_theme: "breeze_cursors",
                 xcursor_size: 16,
+                shake_to_enlarge: true,
                 hide_when_typing: true,
                 hide_after_inactive_ms: Some(
                     3000,
