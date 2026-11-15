@@ -10,17 +10,21 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{IsAlive, Logical, Physical, Point, Transform};
+use smithay::utils::{IsAlive, Logical, Physical, Point, Rectangle, Size, Transform};
 use smithay::wayland::compositor::with_states;
 use xcursor::parser::{parse_xcursor, Image};
 use xcursor::CursorTheme;
 
+mod shake;
+pub use shake::CursorShake;
+
 /// Some default looking `left_ptr` icon.
 static FALLBACK_CURSOR_DATA: &[u8] = include_bytes!("../resources/cursor.rgba");
 
-type XCursorCache = HashMap<(CursorIcon, i32), Option<Rc<XCursor>>>;
+type XCursorCache = HashMap<(CursorIcon, i32, bool), Option<Rc<XCursor>>>;
 
 pub struct CursorManager {
+    pub shake: CursorShake,
     theme: CursorTheme,
     size: u8,
     current_cursor: CursorImageStatus,
@@ -34,6 +38,7 @@ impl CursorManager {
         let theme = CursorTheme::load(theme);
 
         Self {
+            shake: CursorShake::default(),
             theme,
             size,
             current_cursor: CursorImageStatus::default_named(),
@@ -43,6 +48,7 @@ impl CursorManager {
 
     /// Reload the cursor theme.
     pub fn reload(&mut self, theme: &str, size: u8) {
+        self.shake = CursorShake::default();
         Self::ensure_env(theme, size);
         self.theme = CursorTheme::load(theme);
         self.size = size;
@@ -59,7 +65,7 @@ impl CursorManager {
     }
 
     /// Get the current rendering cursor.
-    pub fn get_render_cursor(&self, scale: i32) -> RenderCursor {
+    pub fn get_render_cursor(&self, scale: i32, enlargement: f64) -> RenderCursor {
         match self.current_cursor.clone() {
             CursorImageStatus::Hidden => RenderCursor::Hidden,
             CursorImageStatus::Surface(surface) => {
@@ -75,48 +81,80 @@ impl CursorManager {
 
                 RenderCursor::Surface { hotspot, surface }
             }
-            CursorImageStatus::Named(icon) => self.get_render_cursor_named(icon, scale),
+            CursorImageStatus::Named(icon) => {
+                RenderCursor::Named(self.get_named_cursor(icon, scale, enlargement))
+            }
         }
     }
 
-    fn get_render_cursor_named(&self, icon: CursorIcon, scale: i32) -> RenderCursor {
-        self.get_cursor_with_name(icon, scale)
-            .map(|cursor| RenderCursor::Named {
-                icon,
-                scale,
-                cursor,
-            })
-            .unwrap_or_else(|| RenderCursor::Named {
-                icon: Default::default(),
-                scale,
-                cursor: self.get_default_cursor(scale),
-            })
+    pub fn get_named_cursor(&self, icon: CursorIcon, scale: i32, enlargement: f64) -> NamedCursor {
+        let (icon, cursor) = self
+            .get_cursor_with_name(icon, scale)
+            .map(|cursor| (icon, cursor))
+            .unwrap_or_else(|| (CursorIcon::Default, self.get_default_cursor(scale)));
+
+        let mut named = NamedCursor {
+            icon,
+            scale,
+            cursor,
+            logical_size: None,
+        };
+        if enlargement > 1. {
+            // Use one high-resolution image throughout the shake and shrink animation.
+            // Request enough pixels for the maximum enlargement, not each animation frame.
+            let size = named.cursor.frames()[0].size as i32 * shake::MAX_SCALE;
+            let enlarged = self.get_cursor_at_size(icon, size, true);
+            if let Some(enlarged) = enlarged {
+                let normal = &named.cursor.frames()[0];
+                let large = &enlarged.frames()[0];
+                if large.size > normal.size
+                    && large.width >= normal.width
+                    && large.height >= normal.height
+                {
+                    named.logical_size = Some(
+                        Size::<_, Physical>::from((normal.width as i32, normal.height as i32))
+                            .to_logical(scale),
+                    );
+                    named.cursor = enlarged;
+                }
+            }
+        }
+        named
     }
 
-    pub fn is_current_cursor_animated(&self, scale: i32) -> bool {
+    pub fn is_current_cursor_animated(&self, scale: i32, enlargement: f64) -> bool {
         match &self.current_cursor {
             CursorImageStatus::Hidden => false,
             CursorImageStatus::Surface(_) => false,
             CursorImageStatus::Named(icon) => self
-                .get_cursor_with_name(*icon, scale)
-                .unwrap_or_else(|| self.get_default_cursor(scale))
+                .get_named_cursor(*icon, scale, enlargement)
+                .cursor
                 .is_animated_cursor(),
         }
     }
 
     /// Get named cursor for the given `icon` and `scale`.
     pub fn get_cursor_with_name(&self, icon: CursorIcon, scale: i32) -> Option<Rc<XCursor>> {
+        self.get_cursor_at_size(icon, i32::from(self.size) * scale, false)
+    }
+
+    fn get_cursor_at_size(
+        &self,
+        icon: CursorIcon,
+        size: i32,
+        prefer_larger: bool,
+    ) -> Option<Rc<XCursor>> {
         self.named_cursor_cache
             .borrow_mut()
-            .entry((icon, scale))
-            .or_insert_with_key(|(icon, scale)| {
-                let size = self.size as i32 * scale;
-                let mut cursor = Self::load_xcursor(&self.theme, icon.name(), size);
+            .entry((icon, size, prefer_larger))
+            .or_insert_with_key(|(icon, size, prefer_larger)| {
+                let mut cursor =
+                    Self::load_xcursor(&self.theme, icon.name(), *size, *prefer_larger);
 
                 // Check alternative names to account for non-compliant themes.
                 if cursor.is_err() {
                     for name in icon.alt_names() {
-                        cursor = Self::load_xcursor(&self.theme, name, size);
+                        cursor = Self::load_xcursor(&self.theme, name, *size, *prefer_larger);
                         if cursor.is_ok() {
                             break;
                         }
@@ -156,7 +194,12 @@ impl CursorManager {
 
     /// Load the cursor with the given `name` from the file system picking the closest
     /// one to the given `size`.
-    fn load_xcursor(theme: &CursorTheme, name: &str, size: i32) -> anyhow::Result<XCursor> {
+    fn load_xcursor(
+        theme: &CursorTheme,
+        name: &str,
+        size: i32,
+        prefer_larger: bool,
+    ) -> anyhow::Result<XCursor> {
         let _span = tracy_client::span!("load_xcursor");
 
         let path = theme
@@ -170,13 +213,20 @@ impl CursorManager {
 
         let mut images = parse_xcursor(&buf).context("error parsing cursor icon file")?;
 
-        let (width, height) = images
+        let (nominal_size, width, height) = images
             .iter()
-            .min_by_key(|image| (size - image.size as i32).abs())
-            .map(|image| (image.width, image.height))
+            .min_by_key(|image| {
+                (
+                    prefer_larger && (image.size as i32) < size,
+                    (size - image.size as i32).abs(),
+                )
+            })
+            .map(|image| (image.size, image.width, image.height))
             .unwrap();
 
-        images.retain(move |image| image.width == width && image.height == height);
+        images.retain(move |image| {
+            image.size == nominal_size && image.width == width && image.height == height
+        });
 
         let animation_duration = images.iter().fold(0, |acc, image| acc + image.delay);
 
@@ -218,14 +268,47 @@ pub enum RenderCursor {
         hotspot: Point<i32, Logical>,
         surface: WlSurface,
     },
-    Named {
-        icon: CursorIcon,
-        scale: i32,
-        cursor: Rc<XCursor>,
-    },
+    Named(NamedCursor),
 }
 
-type TextureCache = HashMap<(CursorIcon, i32), Vec<MemoryRenderBuffer>>;
+pub struct NamedCursor {
+    pub icon: CursorIcon,
+    pub scale: i32,
+    pub cursor: Rc<XCursor>,
+    // Keep the normal cursor's display size while sampling a larger image.
+    logical_size: Option<Size<i32, Logical>>,
+}
+
+impl NamedCursor {
+    pub fn size(&self, image: &Image) -> Size<i32, Logical> {
+        self.logical_size.unwrap_or_else(|| {
+            Size::<_, Physical>::from((image.width as i32, image.height as i32))
+                .to_logical(self.scale)
+        })
+    }
+
+    pub fn hotspot(&self, image: &Image) -> Point<f64, Logical> {
+        if let Some(size) = self.logical_size {
+            Point::from((
+                f64::from(image.xhot) * f64::from(size.w) / f64::from(image.width),
+                f64::from(image.yhot) * f64::from(size.h) / f64::from(image.height),
+            ))
+        } else {
+            XCursor::hotspot(image).to_logical(self.scale).to_f64()
+        }
+    }
+
+    pub fn src(&self, image: &Image) -> Option<Rectangle<f64, Logical>> {
+        self.logical_size.map(|_| {
+            Rectangle::from_size(
+                Size::<_, Physical>::from((f64::from(image.width), f64::from(image.height)))
+                    .to_logical(f64::from(self.scale)),
+            )
+        })
+    }
+}
+
+type TextureCache = HashMap<(CursorIcon, i32, u32), Vec<MemoryRenderBuffer>>;
 
 #[derive(Default)]
 pub struct CursorTextureCache {
@@ -237,18 +320,13 @@ impl CursorTextureCache {
         self.cache.get_mut().clear();
     }
 
-    pub fn get(
-        &self,
-        icon: CursorIcon,
-        scale: i32,
-        cursor: &XCursor,
-        idx: usize,
-    ) -> MemoryRenderBuffer {
+    pub fn get(&self, named: &NamedCursor, idx: usize) -> MemoryRenderBuffer {
         self.cache
             .borrow_mut()
-            .entry((icon, scale))
+            .entry((named.icon, named.scale, named.cursor.frames()[0].size))
             .or_insert_with(|| {
-                cursor
+                named
+                    .cursor
                     .frames()
                     .iter()
                     .map(|frame| {
@@ -256,7 +334,7 @@ impl CursorTextureCache {
                             &frame.pixels_rgba,
                             Fourcc::Argb8888,
                             (frame.width as i32, frame.height as i32),
-                            scale,
+                            named.scale,
                             Transform::Normal,
                             None,
                         )
