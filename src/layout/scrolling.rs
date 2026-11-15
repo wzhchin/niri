@@ -788,6 +788,10 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             config,
         );
 
+        self.set_active_column_idx(idx);
+    }
+
+    fn set_active_column_idx(&mut self, idx: usize) {
         if self.active_column_idx != idx {
             self.active_column_idx = idx;
 
@@ -1252,7 +1256,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             .enumerate()
             .find(|(_, col)| col.contains(window))
             .unwrap();
-        let was_normal = column.sizing_mode().is_normal();
+        let prev_sizing_mode = column.sizing_mode();
+        let was_normal = prev_sizing_mode.is_normal();
         let prev_origin = column.tiles_origin();
 
         let (tile_idx, tile) = column
@@ -1364,7 +1369,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             }
 
             // When the active column goes fullscreen, store the view offset to restore later.
-            let is_normal = self.columns[col_idx].sizing_mode().is_normal();
+            let sizing_mode = self.columns[col_idx].sizing_mode();
+            let is_normal = sizing_mode.is_normal();
             if was_normal && !is_normal {
                 self.view_offset_to_restore = Some(self.view_offset.stationary());
             }
@@ -1384,9 +1390,16 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                 None
             };
 
+            // Activation and ordinary redraw commits must not undo disable-auto-scroll-on-click.
+            // Still adjust the view when the column width or sizing mode actually changes.
+            let should_scroll = !self.options.layout.disable_auto_scroll_on_click
+                || offset != 0.
+                || sizing_mode != prev_sizing_mode;
+
             // We might need to move the view to ensure the resized window is still visible. But
             // only do it when the view isn't frozen by an interactive resize or a view gesture.
-            if self.interactive_resize.is_none() && !self.view_offset.is_gesture() {
+            if should_scroll && self.interactive_resize.is_none() && !self.view_offset.is_gesture()
+            {
                 // Synchronize the horizontal view movement with the resize so that it looks nice.
                 // This is especially important for always-centered view.
                 let config = if ongoing_resize_anim {
@@ -1432,7 +1445,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         (from_view_offset - new_view_offset).abs() / self.working_area.size.w
     }
 
-    pub fn activate_window(&mut self, window: &W::Id) -> bool {
+    pub fn activate_window(&mut self, window: &W::Id, scroll: bool) -> bool {
         let column_idx = self.columns.iter().position(|col| col.contains(window));
         let Some(column_idx) = column_idx else {
             return false;
@@ -1440,7 +1453,16 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let column = &mut self.columns[column_idx];
 
         column.activate_window(window);
-        self.activate_column(column_idx);
+        if scroll {
+            self.activate_column(column_idx);
+        } else {
+            // The view offset is relative to the active column. Rebase it so that changing
+            // focus preserves the current view position, including during an animation.
+            let delta = self.column_x(self.active_column_idx) - self.column_x(column_idx);
+            self.view_offset.stop_anim_and_gesture();
+            self.view_offset.offset(delta);
+            self.set_active_column_idx(column_idx);
+        }
 
         true
     }

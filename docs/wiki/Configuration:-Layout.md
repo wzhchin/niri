@@ -8,6 +8,7 @@ Here are the contents of this section at a glance:
 layout {
     gaps 16
     center-focused-column "never"
+    disable-auto-scroll-on-click
     always-center-single-column
     empty-workspace-above-first
     default-column-display "tabbed"
@@ -127,6 +128,24 @@ This can be set to:
 ```kdl
 layout {
     center-focused-column "always"
+}
+```
+
+### `disable-auto-scroll-on-click`
+
+<sup>Since: next release</sup>
+
+If set, clicking a window focuses it without scrolling the view to bring it fully on screen.
+This lets you interact with the visible part of a partially off-screen window while keeping the view in place.
+An ongoing horizontal view animation stops at its current position when you click.
+
+This option takes precedence over `center-focused-column` for ordinary mouse clicks.
+Keyboard focus changes, focus-follows-mouse, overview selection, and interactive moves and resizes keep their usual behavior.
+The option is disabled by default.
+
+```kdl
+layout {
+    disable-auto-scroll-on-click
 }
 ```
 

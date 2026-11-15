@@ -22,6 +22,9 @@ You can customize the look of the window insertion preview in the [`insert-hint`
 
 You can resize windows by holding <kbd>Mod</kbd> and the right mouse button.
 
+You can also hold <kbd>Mod</kbd><kbd>Shift</kbd> and drag with the left mouse button.
+This also works with touchpad left-button dragging and tap-and-drag when enabled.
+
 #### Reset Window Height
 
 <sup>Since: 0.1.6</sup>
